@@ -1,0 +1,188 @@
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/include/uc_priv.h b/include/uc_priv.h
+--- a/include/uc_priv.h	2026-12-02 23:39:37
++++ b/include/uc_priv.h	2026-12-02 23:40:31
+@@ -404,6 +404,11 @@
+     int qemu_icache_linesize;
+     /* ARCH_REGS_STORAGE_SIZE */
+     uc_context_content context_content;
++    // Ergonomic patch: guest-IDT delivery + IRQ line + PIC ack
++    bool x86_guest_idt;
++    int (*pic_ack)(void *user, int *more);
++    void *pic_ack_user;
++    int (*arch_ergo_ctl)(struct uc_struct *uc, int req, void *arg);
+     int cpu_context_size;
+     uint64_t next_pc; // save next PC for some special cases
+     bool hook_insert; // insert new hook at begin of the hook list (append by
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/include/unicorn/unicorn.h b/include/unicorn/unicorn.h
+--- a/include/unicorn/unicorn.h	2026-12-02 23:39:37
++++ b/include/unicorn/unicorn.h	2026-12-03 03:17:53
+@@ -777,6 +777,28 @@
+ UNICORN_EXPORT
+ uc_err uc_ctl(uc_engine *uc, uc_control_type control, ...);
+ 
++/* Ergonomic patch: system-emulation extensions (x86 only). */
++#define UC_ERGO_GUEST_IDT 1 /* arg: NULL. Deliver exceptions/INTs via guest IDT. */
++#define UC_ERGO_IRQ_LINE 2  /* arg: int* level. Assert/deassert the INTR pin. */
++#define UC_ERGO_PIC_ACK 3   /* arg: uc_ergo_pic_t*. Interrupt acknowledge callback. */
++#define UC_ERGO_CPUID 5     /* arg: uc_ergo_cpuid_t*. Override CPUID vendor/version. */
++#define UC_ERGO_STATUS 4    /* arg: uc_ergo_status_t*. */
++typedef struct uc_ergo_pic {
++    int (*ack)(void *user, int *more); /* returns vector, <0 = spurious */
++    void *user;
++} uc_ergo_pic_t;
++typedef struct uc_ergo_status {
++    int halted;
++    uint64_t insns; /* count of the current/last uc_emu_start */
++} uc_ergo_status_t;
++
++typedef struct uc_ergo_cpuid {
++    char vendor[12]; /* EBX, EDX, ECX order, as printed: "CyrixInstead" */
++    uint32_t version; /* CPUID.1 EAX: family/model/stepping */
++} uc_ergo_cpuid_t;
++UNICORN_EXPORT
++uc_err uc_ergo_ctl(uc_engine *uc, int req, void *arg);
++
+ /*
+  Report the last error number when some API function fails.
+  Like glibc's errno, uc_errno might not retain its old value once accessed.
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/qemu/accel/tcg/cpu-exec.c b/qemu/accel/tcg/cpu-exec.c
+--- a/qemu/accel/tcg/cpu-exec.c	2026-12-02 23:39:38
++++ b/qemu/accel/tcg/cpu-exec.c	2026-12-02 23:40:31
+@@ -412,6 +412,15 @@
+             JIT_CALLBACK_GUARD(((uc_cb_hookintr_t)hook->callback)(uc, cpu->exception_index, hook->user_data));
+             catched = true;
+         }
++#if defined(TARGET_I386)
++        /* Ergonomic patch: with no INTR hook and guest-IDT mode on, deliver
++         * the exception/interrupt through the guest's IDT like real QEMU. */
++        if (!catched && uc->x86_guest_idt) {
++            CPUClass *cc = CPU_GET_CLASS(cpu);
++            cc->do_interrupt(cpu);
++            catched = true;
++        }
++#endif
+         // Unicorn: If un-catched interrupt, stop executions.
+         if (!catched) {
+             // printf("AAAAAAAAAAAA\n"); qq
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/qemu/target/i386/seg_helper.c b/qemu/target/i386/seg_helper.c
+--- a/qemu/target/i386/seg_helper.c	2026-12-02 23:39:37
++++ b/qemu/target/i386/seg_helper.c	2026-12-02 23:40:31
+@@ -1265,11 +1265,20 @@
+         cpu_svm_check_intercept_param(env, SVM_EXIT_INTR, 0, 0);
+         cs->interrupt_request &= ~(CPU_INTERRUPT_HARD |
+                                    CPU_INTERRUPT_VIRQ);
+-        // intno = cpu_get_pic_interrupt(env);
+-        intno = 0;
+-        //qemu_log_mask(CPU_LOG_TB_IN_ASM,
+-        //              "Servicing hardware INT=0x%02x\n", intno);
+-        do_interrupt_x86_hardirq(env, intno, 1);
++        /* Ergonomic patch: vector comes from the host's PIC model. */
++        if (env->uc->pic_ack) {
++            int more = 0;
++            intno = env->uc->pic_ack(env->uc->pic_ack_user, &more);
++            if (more) {
++                cs->interrupt_request |= CPU_INTERRUPT_HARD;
++            }
++            if (intno >= 0) {
++                do_interrupt_x86_hardirq(env, intno, 1);
++            }
++        } else {
++            intno = 0;
++            do_interrupt_x86_hardirq(env, intno, 1);
++        }
+         break;
+     case CPU_INTERRUPT_VIRQ:
+         /* FIXME: this should respect TPR */
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/qemu/target/i386/unicorn.c b/qemu/target/i386/unicorn.c
+--- a/qemu/target/i386/unicorn.c	2026-12-02 23:39:37
++++ b/qemu/target/i386/unicorn.c	2026-12-03 03:17:53
+@@ -2013,6 +2013,9 @@
+ 
+ static bool x86_stop_interrupt(struct uc_struct *uc, int intno)
+ {
++    if (uc->x86_guest_idt) {
++        return false; /* every exception goes to the guest's IDT */
++    }
+     switch (intno) {
+     default:
+         return false;
+@@ -2021,6 +2024,50 @@
+     }
+ }
+ 
++/* Ergonomic patch: system-emulation extensions. */
++static int x86_ergo_ctl(struct uc_struct *uc, int req, void *arg)
++{
++    CPUState *cs = uc->cpu;
++    switch (req) {
++    case 1: /* UC_ERGO_GUEST_IDT */
++        uc->x86_guest_idt = true;
++        return 0;
++    case 2: { /* UC_ERGO_IRQ_LINE */
++        int level = *(int *)arg;
++        if (level) {
++            cs->interrupt_request |= CPU_INTERRUPT_HARD;
++        } else {
++            cs->interrupt_request &= ~CPU_INTERRUPT_HARD;
++        }
++        return 0;
++    }
++    case 3: { /* UC_ERGO_PIC_ACK */
++        uc_ergo_pic_t *p = arg;
++        uc->pic_ack = p->ack;
++        uc->pic_ack_user = p->user;
++        return 0;
++    }
++    case 5: { /* UC_ERGO_CPUID */
++        uc_ergo_cpuid_t *c = arg;
++        CPUX86State *env = &X86_CPU(cs)->env;
++        uint32_t w[3];
++        memcpy(w, c->vendor, 12);
++        env->cpuid_vendor1 = w[0];
++        env->cpuid_vendor2 = w[1];
++        env->cpuid_vendor3 = w[2];
++        env->cpuid_version = c->version;
++        return 0;
++    }
++    case 4: { /* UC_ERGO_STATUS */
++        uc_ergo_status_t *st = arg;
++        st->halted = cs->halted;
++        st->insns = uc->emu_counter;
++        return 0;
++    }
++    }
++    return -1;
++}
++
+ static bool x86_insn_hook_validate(uint32_t insn_enum)
+ {
+     // for x86 we can only hook IN, OUT, SYSCALL, SYSENTER, CPUID, RDTSC, and
+@@ -2079,6 +2126,7 @@
+     uc->set_pc = x86_set_pc;
+     uc->get_pc = x86_get_pc;
+     uc->stop_interrupt = x86_stop_interrupt;
++    uc->arch_ergo_ctl = x86_ergo_ctl;
+     uc->insn_hook_validate = x86_insn_hook_validate;
+     uc->opcode_hook_invalidate = x86_opcode_hook_invalidate;
+     uc->cpus_init = x86_cpus_init;
+diff -ruN --exclude=build --exclude=*.o --exclude=.git a/uc.c b/uc.c
+--- a/uc.c	2026-12-02 23:39:38
++++ b/uc.c	2026-12-02 23:44:11
+@@ -3068,3 +3068,17 @@
+             (double)(end - tracer->starts[loc]) / (double)(1000));
+ }
+ #endif
++
++/* Ergonomic patch: forwards to the architecture's extension handler. */
++UNICORN_EXPORT
++uc_err uc_ergo_ctl(uc_engine *uc, int req, void *arg)
++{
++    if (!uc) {
++        return UC_ERR_ARG;
++    }
++    UC_INIT(uc); /* engine setup is lazy; the arch hooks exist only after it */
++    if (!uc->arch_ergo_ctl) {
++        return UC_ERR_ARG;
++    }
++    return uc->arch_ergo_ctl(uc, req, arg) == 0 ? UC_ERR_OK : UC_ERR_ARG;
++}

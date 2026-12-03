@@ -1,0 +1,17 @@
+# Build output
+/ergo
+/dist/
+/tools/dis
+/tools/make_icon
+/third_party/unicorn/
+*.o
+.DS_Store
+
+# Reference repo and firmware: not ours to redistribute (see README)
+/sowbug-audrey/
+*.cf
+*.afs
+*.img
+
+# Local emulator state
+flash-state.bin

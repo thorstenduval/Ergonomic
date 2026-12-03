@@ -1,0 +1,150 @@
+--- a/qemu/accel/tcg/cputlb.c	2026-12-03 10:01:09
++++ b/qemu/accel/tcg/cputlb.c	2026-12-03 10:05:58
+@@ -283,8 +283,10 @@
+ #endif
+ }
+ 
++unsigned long ergo_stat_fill, ergo_stat_flush, ergo_stat_notdirty;
+ static void tlb_flush_by_mmuidx_async_work(CPUState *cpu, run_on_cpu_data data)
+ {
++    ergo_stat_flush++;
+     CPUArchState *env = cpu->env_ptr;
+     uint16_t asked = data.host_int;
+     uint16_t all_dirty, work, to_clean;
+@@ -612,10 +614,40 @@
+ 
+ /* update the TLBs so that writes to code in the virtual page 'addr'
+    can be detected */
++/* Ergonomic perf patch: once a page holds translated code, stores to it must
++ * take the slow "notdirty" path again so self-modifying code is caught. */
++static inline void ergo_protect_entry(CPUTLBEntry *e, hwaddr iotlb_addr, ram_addr_t page)
++{
++    uintptr_t a = e->addr_write;
++    if ((a & (TLB_INVALID_MASK | TLB_MMIO | TLB_DISCARD_WRITE | TLB_NOTDIRTY)) == 0) {
++        if ((((a & TARGET_PAGE_MASK) + iotlb_addr) & TARGET_PAGE_MASK) == page) {
++            e->addr_write = a | TLB_NOTDIRTY;
++        }
++    }
++}
++
+ void tlb_protect_code(struct uc_struct *uc, ram_addr_t ram_addr)
+ {
+-    cpu_physical_memory_test_and_clear_dirty(ram_addr, TARGET_PAGE_SIZE,
+-                                             DIRTY_MEMORY_CODE);
++    CPUState *cpu = uc->cpu;
++    CPUArchState *env;
++    int mmu_idx;
++
++    if (!cpu) {
++        return;
++    }
++    env = cpu->env_ptr;
++    ram_addr &= TARGET_PAGE_MASK;
++    for (mmu_idx = 0; mmu_idx < NB_MMU_MODES; mmu_idx++) {
++        unsigned int i, n = tlb_n_entries(&env_tlb(env)->f[mmu_idx]);
++        for (i = 0; i < n; i++) {
++            ergo_protect_entry(&env_tlb(env)->f[mmu_idx].table[i],
++                               env_tlb(env)->d[mmu_idx].iotlb[i].addr, ram_addr);
++        }
++        for (i = 0; i < CPU_VTLB_SIZE; i++) {
++            ergo_protect_entry(&env_tlb(env)->d[mmu_idx].vtable[i],
++                               env_tlb(env)->d[mmu_idx].viotlb[i].addr, ram_addr);
++        }
++    }
+ }
+ 
+ /* update the TLB so that writes in physical page 'phys_addr' are no longer
+@@ -999,6 +1031,7 @@
+                      MMUAccessType access_type, int mmu_idx, uintptr_t retaddr)
+ {
+     CPUClass *cc = CPU_GET_CLASS(cpu);
++    ergo_stat_fill++;
+ #ifndef NDEBUG
+     bool ok;
+ 
+@@ -1186,6 +1219,8 @@
+     return get_page_addr_code_hostp(env, addr, NULL);
+ }
+ 
++bool ergo_tb_page_has_code(struct uc_struct *uc, ram_addr_t ram_addr);
++
+ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+                            CPUIOTLBEntry *iotlbentry, uintptr_t retaddr,
+                            CPUTLBEntry *tlbe)
+@@ -1193,23 +1228,27 @@
+ #ifdef TARGET_ARM
+     struct uc_struct *uc = cpu->uc;
+ #endif
++    ergo_stat_notdirty++;
+     ram_addr_t ram_addr = mem_vaddr + iotlbentry->addr;
+     MemoryRegion *mr = cpu->uc->memory_mapping(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK));
+ 
+-    if (mr && (mr->perms & UC_PROT_EXEC) != 0) {
++    /* Ergonomic perf patch: only pages that actually hold translated code need
++     * the (expensive) lock + invalidate, and only they stay "not dirty". */
++    bool has_code = ergo_tb_page_has_code(cpu->uc, ram_addr);
++    if (has_code && mr && (mr->perms & UC_PROT_EXEC) != 0) {
+         struct page_collection *pages
+             = page_collection_lock(cpu->uc, ram_addr, ram_addr + size);
+         tb_invalidate_phys_page_fast(cpu->uc, pages, ram_addr, size, retaddr);
+         page_collection_unlock(pages);
++        has_code = ergo_tb_page_has_code(cpu->uc, ram_addr);
+     }
+ 
+-    /* For exec pages, this is cleared in tb_gen_code. */
+     // If we:
+     // - have memory hooks installed
+     // - or doing snapshot
+     // , then never clean the tlb
+-    if (!(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+-            !(tlbe->addr_code != -1) &&
++    if (!has_code &&
++            !(!mr || (tlbe->addr_write != -1 && mr->priority < cpu->uc->snapshot_level)) &&
+             !uc_mem_hook_installed(cpu->uc, tlbe->paddr | (mem_vaddr & ~TARGET_PAGE_MASK))) {
+         tlb_set_dirty(cpu, mem_vaddr);
+     }
+--- a/qemu/accel/tcg/translate-all.c	2026-12-03 10:01:09
++++ b/qemu/accel/tcg/translate-all.c	2026-12-03 10:01:32
+@@ -2016,6 +2016,13 @@
+  *
+  * Call with all @pages in the range [@start, @start + len[ locked.
+  */
++/* Ergonomic perf patch: does this RAM page currently hold translated code? */
++bool ergo_tb_page_has_code(struct uc_struct *uc, tb_page_addr_t addr)
++{
++    PageDesc *p = page_find(uc, addr >> TARGET_PAGE_BITS);
++    return p && p->first_tb;
++}
++
+ void tb_invalidate_phys_page_fast(struct uc_struct *uc, struct page_collection *pages,
+                                   tb_page_addr_t start, int len,
+                                   uintptr_t retaddr)
+--- a/qemu/include/exec/exec-all.h	2026-12-03 10:13:47
++++ b/qemu/include/exec/exec-all.h	2026-12-03 10:12:20
+@@ -479,24 +479,14 @@
+ 
+ static inline bool uc_mem_hook_installed(struct uc_struct *uc, hwaddr paddr)
+ {
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_UNMAPPED, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_UNMAPPED, paddr))
+-        return true;
++    /* Ergonomic perf patch: the unmapped/protection hooks only fire on faults,
++     * so they must not force every access onto the slow path. */
+     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_PROT, paddr))
+         return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_FETCH_PROT, paddr))
+-        return true;
+     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_READ_AFTER, paddr))
+         return true;
+     if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE, paddr))
+         return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_UNMAPPED, paddr))
+-        return true;
+-    if (HOOK_EXISTS_BOUNDED(uc, UC_HOOK_MEM_WRITE_PROT, paddr))
+-        return true;
+     return false;
+ }
+ 
